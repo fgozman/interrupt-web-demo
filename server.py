@@ -241,6 +241,7 @@ async def run_and_stream(graph_input, thread_id: str, leg: str = "run"):
     try:
         stream = await graph.astream_events(graph_input, config, version="v3")
 
+        log.info("returned from astream_events")
         # 1) Token-by-token LLM output (one ChatModelStream per LLM call)
         async for message in stream.messages:
             log.debug("[%s] assistant message start", thread_id)
