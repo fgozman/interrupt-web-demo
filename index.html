@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Email review – LangGraph interrupt demo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #e9edf1; --paper: #ffffff; --ink: #1d2733; --muted: #5d6b7a;
+    --line: #c9d2dc; --accent: #2f5da8; --ok: #2e7d5b; --warn: #a8481f;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151b22; --paper: #1f2730; --ink: #e4e9ee; --muted: #93a1b0;
+      --line: #36424f; --accent: #7fa6e6; --ok: #6cc59b; --warn: #e8936c;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 17px/1.55 "Atkinson Hyperlegible", system-ui, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  .lede { color: var(--muted); margin: 0 0 28px; }
+
+  form.ask { display: flex; gap: 10px; margin-bottom: 28px; }
+  textarea, input[type=text] {
+    width: 100%; font: inherit; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px;
+  }
+  form.ask input { flex: 1; }
+  button {
+    font: inherit; font-weight: 700; border: 0; border-radius: 6px;
+    padding: 10px 16px; cursor: pointer; background: var(--accent); color: #fff;
+  }
+  @media (prefers-color-scheme: dark) { button { color: #10161d; } }
+  button.ok { background: var(--ok); }
+  button.quiet { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+  /* The draft is shown as the email itself: the one bold element on the page */
+  .email {
+    background: var(--paper); border-radius: 4px; padding: 28px 30px;
+    border-top: 6px solid var(--accent); min-height: 160px;
+    box-shadow: 0 1px 0 var(--line);
+  }
+  .email .to { color: var(--muted); font-size: .9rem; margin-bottom: 14px; }
+  .email .body { white-space: pre-wrap; }
+  .email.empty .body { color: var(--muted); }
+  .caret::after {
+    content: ""; display: inline-block; width: .5em; height: 1.1em;
+    background: var(--accent); vertical-align: -.15em; margin-left: 2px;
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .caret::after { animation: none; } }
+
+  .review {
+    margin-top: 16px; padding: 18px 20px; border-left: 4px solid var(--warn);
+    background: var(--paper); border-radius: 4px;
+  }
+  .review p { margin: 0 0 12px; font-weight: 700; }
+  .review .row { display: flex; flex-wrap: wrap; gap: 10px; }
+  .review .sub { margin-top: 12px; display: grid; gap: 10px; }
+  .status { margin-top: 16px; font-weight: 700; color: var(--ok); }
+  .status.err { color: var(--warn); }
+
+  details { margin-top: 32px; color: var(--muted); font-size: .9rem; }
+  summary { cursor: pointer; }
+  #log {
+    max-height: 220px; overflow: auto; margin: 8px 0 0; padding: 10px 12px;
+    background: var(--paper); border-radius: 4px; font: 13px/1.5 ui-monospace, Menlo, monospace;
+    white-space: pre-wrap;
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Draft a support reply</h1>
+  <p class="lede">Claude writes the email live. Nothing is sent until you approve it.</p>
+
+  <form class="ask" id="askForm">
+    <input type="text" id="request" aria-label="What should the email say?"
+           value="Tell Sam their $120 refund is approved">
+    <button id="startBtn" type="submit">Write draft</button>
+  </form>
+
+  <article class="email empty" id="email" aria-live="polite">
+    <div class="to">To: customer</div>
+    <div class="body" id="draft">Your draft will appear here.</div>
+  </article>
+
+  <section class="review" id="review" hidden>
+    <p id="question">Send this email?</p>
+    <div class="row">
+      <button class="ok" id="approveBtn">Approve and send</button>
+      <button class="quiet" id="editBtn">Edit it myself</button>
+      <button class="quiet" id="rejectBtn">Ask for changes</button>
+    </div>
+    <div class="sub" id="editBox" hidden>
+      <textarea id="editText" rows="6" aria-label="Edited email"></textarea>
+      <div><button id="saveEditBtn">Send my version</button></div>
+    </div>
+    <div class="sub" id="rejectBox" hidden>
+      <input type="text" id="feedback" placeholder="e.g. Make it warmer and apologize for the delay"
+             aria-label="What should change?">
+      <div><button id="sendFeedbackBtn">Rewrite draft</button></div>
+    </div>
+  </section>
+
+  <div class="status" id="status" hidden></div>
+
+  <details>
+    <summary>Stream events</summary>
+    <pre id="log"></pre>
+  </details>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let threadId = null;
+let busy = false;
+
+// ---- SSE over fetch (EventSource can't POST) ------------------------------
+async function streamSSE(url, body, handlers) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Server returned ${res.status}`);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sep;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const raw = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      let event = "message", data = "";
+      for (const line of raw.split("\n")) {
+        if (line.startsWith("event: ")) event = line.slice(7);
+        else if (line.startsWith("data: ")) data += line.slice(6);
+      }
+      const payload = data ? JSON.parse(data) : {};
+      log(event, payload);
+      handlers[event]?.(payload);
+    }
+  }
+}
+
+// ---- UI handlers for each server event ------------------------------------
+const handlers = {
+  message_start() {
+    $("email").classList.remove("empty");
+    $("draft").textContent = "";
+    $("draft").classList.add("caret");
+  },
+  token({ text }) {
+    $("draft").textContent += text;
+  },
+  interrupt({ value }) {
+    $("draft").classList.remove("caret");
+    $("draft").textContent = value.draft;   // authoritative copy from graph state
+    $("question").textContent = value.question;
+    $("editText").value = value.draft;
+    showReview(true);
+  },
+  done({ state }) {
+    $("draft").classList.remove("caret");
+    $("draft").textContent = state.draft;
+    setStatus(state.status === "sent" ? "Sent." : `Finished: ${state.status}`);
+  },
+  error({ message }) {
+    $("draft").classList.remove("caret");
+    setStatus(`Something went wrong: ${message}`, true);
+  },
+};
+
+async function run(url, body) {
+  setBusy(true);
+  showReview(false);
+  $("status").hidden = true;
+  try {
+    await streamSSE(url, body, handlers);
+  } catch (err) {
+    handlers.error({ message: err.message });
+  } finally {
+    setBusy(false);
+  }
+}
+
+// ---- Wiring ---------------------------------------------------------------
+$("askForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) return;
+  threadId = crypto.randomUUID();          // one thread per email; reused on resume
+  $("log").textContent = "";
+  run("/run", { thread_id: threadId, request: $("request").value });
+});
+
+$("approveBtn").onclick = () =>
+  run("/resume", { thread_id: threadId, action: "approve" });
+
+$("editBtn").onclick = () => { $("editBox").hidden = false; $("rejectBox").hidden = true; $("editText").focus(); };
+$("rejectBtn").onclick = () => { $("rejectBox").hidden = false; $("editBox").hidden = true; $("feedback").focus(); };
+
+$("saveEditBtn").onclick = () =>
+  run("/resume", { thread_id: threadId, action: "edit", draft: $("editText").value });
+
+$("sendFeedbackBtn").onclick = () =>
+  run("/resume", { thread_id: threadId, action: "reject", feedback: $("feedback").value });
+
+// ---- Helpers --------------------------------------------------------------
+function showReview(show) {
+  $("review").hidden = !show;
+  $("editBox").hidden = true;
+  $("rejectBox").hidden = true;
+  $("feedback").value = "";
+}
+function setBusy(b) {
+  busy = b;
+  document.querySelectorAll("button").forEach((btn) => (btn.disabled = b));
+}
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("err", isError);
+  $("status").hidden = false;
+}
+function log(event, payload) {
+  const short = event === "token" ? JSON.stringify(payload.text) : JSON.stringify(payload);
+  $("log").textContent += `${event}  ${short}\n`;
+  $("log").scrollTop = $("log").scrollHeight;
+}
+</script>
+</body>
+</html>
