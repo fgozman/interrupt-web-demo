@@ -52,9 +52,12 @@ to be filled in.
 | `LLM_PROVIDER` | `anthropic` | `anthropic`, `opencode`, or any `init_chat_model` provider |
 | `ANTHROPIC_API_KEY` | — | Key for the default provider |
 | `MODEL` | `anthropic:claude-sonnet-4-6` | Model string, e.g. `openai:gpt-4o`, `google_genai:gemini-2.5-flash` |
-| `OPENCODE_API_KEY` | — | Key for OpenCode Zen / Go |
-| `OPENCODE_MODEL` | — | Model ID from `https://opencode.ai/zen/v1/models` |
-| `OPENCODE_BASE_URL` | `https://opencode.ai/zen/v1` | Use `.../zen/go/v1` for the Go plan |
+| `OPENCODE_PLAN` | `zen` | `zen` (pay-as-you-go) or `go` (monthly subscription) |
+| `OPENCODE_API_KEY` / `OPENCODE_MODEL` | — | Shared credential and model ID for either lane |
+| `OPENCODE_ZEN_API_KEY` / `OPENCODE_ZEN_MODEL` | — | Per-lane override for the Zen lane |
+| `OPENCODE_GO_API_KEY` / `OPENCODE_GO_MODEL` | — | Per-lane override for the Go lane |
+| `OPENCODE_BASE_URL` | per plan | Explicit base URL; overrides `OPENCODE_PLAN` |
+| `OPENCODE_SESSION_ID` | random per process | Pinned `x-opencode-session` value for the Go lane |
 | `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY` | — | Keys for other providers |
 | `FAKE_LLM` | `0` | `1` = canned replies, no API key needed |
 
@@ -76,10 +79,17 @@ Any model string accepted by `init_chat_model` works; install the matching
 # Anthropic (default)
 MODEL=anthropic:claude-sonnet-4-6
 
-# OpenCode Zen via its OpenAI-compatible endpoint
+# OpenCode Zen — pay-as-you-go against your account balance
 LLM_PROVIDER=opencode
+OPENCODE_PLAN=zen
 OPENCODE_API_KEY=...
 OPENCODE_MODEL=...
+
+# OpenCode Go — monthly subscription (or Go Plus / Go Teams)
+LLM_PROVIDER=opencode
+OPENCODE_PLAN=go
+OPENCODE_GO_API_KEY=...
+OPENCODE_GO_MODEL=...
 
 # Any other init_chat_model provider
 LLM_PROVIDER=openai
@@ -87,9 +97,38 @@ MODEL=openai:gpt-4o
 OPENAI_API_KEY=...
 ```
 
-For `LLM_PROVIDER=opencode`, the server uses `ChatOpenAI` pointed at
-`OPENCODE_BASE_URL` and switches to the `/responses` API automatically for `gpt-*`
-models.
+### OpenCode Zen vs Go
+
+Both lanes share one credential — the same key calls either service — so `OPENCODE_PLAN`
+is what actually switches between them:
+
+| | Zen | Go |
+| --- | --- | --- |
+| Base URL | `https://opencode.ai/zen/v1` | `https://opencode.ai/zen/go/v1` |
+| Billing | account balance, pay-as-you-go | monthly subscription |
+| `x-opencode-session` | ignored | **required** |
+
+Because you may hold two keys (one per workspace or account), the server checks the
+per-lane variables first and falls back to the shared ones:
+`OPENCODE_GO_API_KEY` → `OPENCODE_API_KEY`, and `OPENCODE_GO_MODEL` → `OPENCODE_MODEL`
+(same for `OPENCODE_ZEN_*`).
+
+For `LLM_PROVIDER=opencode`, the server builds a `ChatOpenAI` client pointed at the
+resolved base URL:
+
+- It switches to the `/responses` API automatically for `gpt-*` models.
+- On the Go lane it sends `x-opencode-session`, which Go uses for routing and prompt
+  caching and **rejects with `400 MissingSessionID` if absent**. The value defaults to
+  `interrupt-web-demo-<uuid>` per server process; pin it with `OPENCODE_SESSION_ID`, or
+  set `OPENCODE_BASE_URL` to a `.../zen/go/v1` URL to force Go behaviour.
+- It fails fast at startup when the key or model for the selected plan is missing.
+
+List model IDs with:
+
+```bash
+curl https://opencode.ai/zen/v1/models       # Zen
+curl https://opencode.ai/zen/go/v1/models    # Go
+```
 
 ## How it works
 
@@ -162,5 +201,7 @@ In the async API, `stream.interrupted()`, `stream.interrupts()`, and `stream.out
 - v3 event streaming is currently beta; the server silences its experimental warning.
 - `.env` holds secrets and is git-ignored; commit `.env.example` instead, never real keys.
 - `LLM_PROVIDER=opencode` fails fast at startup if `OPENCODE_API_KEY` or
-  `OPENCODE_MODEL` is missing.
+  `OPENCODE_MODEL` (or the per-lane pairs) is missing for the selected `OPENCODE_PLAN`.
+- The Go lane is meant for coding-agent traffic; keep a stable `OPENCODE_SESSION_ID` per
+  conversation if you care about prompt-cache affinity.
 - Add a timeout/cleanup for threads that are paused forever.

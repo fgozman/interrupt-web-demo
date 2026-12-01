@@ -13,7 +13,13 @@ Run:
 
 Configuration (from .env or the environment):
   LLM_PROVIDER=anthropic               default; uses ANTHROPIC_API_KEY + MODEL
-  LLM_PROVIDER=opencode                OpenAI-compatible; OPENCODE_API_KEY + OPENCODE_MODEL
+  LLM_PROVIDER=opencode                OpenAI-compatible Zen or Go lane:
+    OPENCODE_PLAN=zen|go               which lane (default zen)
+    OPENCODE_API_KEY, OPENCODE_MODEL   shared key/model for either lane
+    OPENCODE_ZEN_API_KEY, ..._GO_API_KEY, OPENCODE_ZEN_MODEL, ..._GO_MODEL
+                                       optional per-lane overrides
+    OPENCODE_BASE_URL, OPENCODE_SESSION_ID
+                                       optional; Go gets a session header
   LLM_PROVIDER=openai|google|...       any init_chat_model provider + MODEL
   FAKE_LLM=1                           canned replies, no key needed
 """
@@ -24,6 +30,7 @@ import warnings
 from itertools import cycle
 from pathlib import Path
 from typing import Literal, TypedDict
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -49,23 +56,50 @@ def make_llm() -> BaseChatModel:
         provider = "fake"
 
     if provider == "opencode":
-        # OpenCode Zen (pay-per-use) or Go (subscription) via its OpenAI-compatible API.
-        # List model IDs with:  curl https://opencode.ai/zen/v1/models
+        # OpenCode Zen (pay-as-you-go) and Go (monthly subscription) are two lanes
+        # behind ONE credential: same key, different base URL, and Go additionally
+        # wants a stable x-opencode-session header per conversation.
+        # List model IDs with:  curl https://opencode.ai/zen/v1/models   (Zen)
+        #                       curl https://opencode.ai/zen/go/v1/models (Go)
         from langchain_openai import ChatOpenAI
 
-        api_key = os.getenv("OPENCODE_API_KEY")
-        model = os.getenv("OPENCODE_MODEL")
+        plan = os.getenv("OPENCODE_PLAN", "zen").lower()
+        if plan not in {"zen", "go"}:
+            raise RuntimeError(f"OPENCODE_PLAN must be 'zen' or 'go', not {plan!r}.")
+
+        # Per-lane keys/models win, then the shared OPENCODE_* names, so a single
+        # key covers both lanes while still allowing a separate one per plan.
+        lane = plan.upper()
+        api_key = os.getenv(f"OPENCODE_{lane}_API_KEY") or os.getenv("OPENCODE_API_KEY")
+        model = os.getenv(f"OPENCODE_{lane}_MODEL") or os.getenv("OPENCODE_MODEL")
         if not api_key or not model:
             raise RuntimeError(
-                "LLM_PROVIDER=opencode needs OPENCODE_API_KEY and OPENCODE_MODEL "
-                "(pick a model ID from https://opencode.ai/zen/v1/models)."
+                f"LLM_PROVIDER=opencode (OPENCODE_PLAN={plan}) needs an API key and a "
+                f"model: set OPENCODE_{lane}_API_KEY / OPENCODE_API_KEY and "
+                f"OPENCODE_{lane}_MODEL / OPENCODE_MODEL (pick a model ID from "
+                f"https://opencode.ai/zen{'/go' if plan == 'go' else ''}/v1/models)."
             )
+
+        base_url = os.getenv("OPENCODE_BASE_URL") or (
+            "https://opencode.ai/zen/go/v1" if plan == "go" else "https://opencode.ai/zen/v1"
+        )
+
+        headers: dict[str, str] = {}
+        if plan == "go" or "/zen/go/" in base_url:
+            # Go routes and prompt-caches per conversation; a request without this
+            # header is rejected with 400 MissingSessionID. Zen ignores it.
+            headers["x-opencode-session"] = (
+                os.getenv("OPENCODE_SESSION_ID") or f"interrupt-web-demo-{uuid4().hex}"
+            )
+            headers.setdefault("User-Agent", "interrupt-web-demo/0.1")
+
         return ChatOpenAI(
             model=model,
             api_key=api_key,
-            # Zen: https://opencode.ai/zen/v1   Go: https://opencode.ai/zen/go/v1
-            base_url=os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1"),
-            # Zen serves GPT models on /v1/responses, everything else on /chat/completions.
+            base_url=base_url,
+            default_headers=headers or None,
+            # GPT models are served on /v1/responses, everything else on
+            # /v1/chat/completions.
             use_responses_api=model.startswith("gpt-"),
         )
 
