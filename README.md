@@ -177,11 +177,42 @@ lines greppable and keep whole emails and credentials out of the logs.
 
 ### The graph
 
+Three nodes, five edges. `human_review` is the interrupt point and has **three**
+conditional exits: `approve` and `edit` both go to `send`, `reject` goes *backwards* to
+`write_draft` — that backward edge is the loop, drawn as the arc on top:
+
 ```
-START → write_draft → human_review → send → END
+              ┌── reject (feedback) ───────┐
+              │                            │
+              ▼                            │
+START ──▶ write_draft ──▶ human_review ⏸ ──┘
                           │
-                          └─(reject)→ write_draft   (loops back to the interrupt)
+                          ├── approve ──────────────────▶ send ──▶ END
+                          └── edit: update={"draft": …} ─▶ send ──▶ END
+
+⏸  interrupt() — the run stops here; POST /resume supplies the return value
+↻  reject — re-enters write_draft, re-drafts, and hits the same ⏸ again (loop)
 ```
+
+Same graph as Mermaid (renders on GitHub):
+
+```mermaid
+flowchart TD
+    START([START]) --> W[write_draft]
+    W --> R{{human_review ⏸ interrupt}}
+    R -->|approve| SEND[send]
+    R -->|edit · update: draft| SEND
+    R -->|reject · update: feedback| W
+    SEND --> END([END])
+```
+
+| Edge | Kind | Guards |
+| --- | --- | --- |
+| `START → write_draft` | fixed | — |
+| `write_draft → human_review` | fixed | — |
+| `human_review → write_draft` | `Command(goto=…)` | **`reject`** — the loop |
+| `human_review → send` | `Command(goto=…)` | `approve` (unchanged draft), `edit` (`update={"draft": …}`) |
+| `send → END` | fixed | — |
 
 ```python
 def human_review(state: State):

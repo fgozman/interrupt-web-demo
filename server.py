@@ -223,7 +223,10 @@ builder.add_edge("send", END)
 # InMemorySaver is fine for a demo; use a Postgres/SQLite saver in production
 # so paused threads survive restarts and work across multiple workers.
 graph = builder.compile(checkpointer=InMemorySaver())
-log.debug("graph compiled with InMemorySaver: START -> write_draft -> human_review -> send",)
+log.debug(
+    "graph compiled with InMemorySaver: START -> write_draft -> human_review "
+    "-approve/edit-> send -> END, human_review -reject-> write_draft (loop)",
+)
 
 
 # ---------------------------------------------------------------- SSE plumbing
