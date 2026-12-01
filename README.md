@@ -22,6 +22,8 @@ back to the same thread and the graph resumes right where it paused.
 | --- | --- |
 | `server.py` | LangGraph graph, LLM setup, SSE streaming endpoints |
 | `index.html` | Single-file UI: live draft, review buttons, event log |
+| `.env.example` | Template for API keys and model settings |
+| `.env` | Your local config (git-ignored — create it from the example) |
 | `pyproject.toml` / `requirements.txt` | Dependencies |
 | `uv.lock` | Locked dependency versions (uv) |
 
@@ -31,16 +33,35 @@ back to the same thread and the graph resumes right where it paused.
 pip install -r requirements.txt
 # or: uv sync && source .venv/bin/activate
 
-export ANTHROPIC_API_KEY=sk-...
+cp .env.example .env     # then add your API key
 uvicorn server:app --reload
 ```
 
 Open <http://localhost:8000>.
 
+`.env` is loaded by `server.py` at import time (`python-dotenv`), so no `export`
+needed. Variables already set in your shell take precedence over `.env`.
+
+## Configuration
+
+Copy `.env.example` to `.env` and edit it. Only the keys for the provider you pick need
+to be filled in.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLM_PROVIDER` | `anthropic` | `anthropic`, `opencode`, or any `init_chat_model` provider |
+| `ANTHROPIC_API_KEY` | — | Key for the default provider |
+| `MODEL` | `anthropic:claude-sonnet-4-6` | Model string, e.g. `openai:gpt-4o`, `google_genai:gemini-2.5-flash` |
+| `OPENCODE_API_KEY` | — | Key for OpenCode Zen / Go |
+| `OPENCODE_MODEL` | — | Model ID from `https://opencode.ai/zen/v1/models` |
+| `OPENCODE_BASE_URL` | `https://opencode.ai/zen/v1` | Use `.../zen/go/v1` for the Go plan |
+| `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY` | — | Keys for other providers |
+| `FAKE_LLM` | `0` | `1` = canned replies, no API key needed |
+
 ### Without an API key
 
-Set `FAKE_LLM=1` to swap Claude for LangChain's `GenericFakeChatModel`, which replays a
-canned email (still streamed token by token):
+Set `FAKE_LLM=1` (in `.env` or the shell) to swap the LLM for LangChain's
+`GenericFakeChatModel`, which replays a canned email (still streamed token by token):
 
 ```bash
 FAKE_LLM=1 uvicorn server:app --reload
@@ -48,12 +69,27 @@ FAKE_LLM=1 uvicorn server:app --reload
 
 ### Choose a different model
 
-```bash
-MODEL=openai:gpt-4o uvicorn server:app --reload
-```
-
 Any model string accepted by `init_chat_model` works; install the matching
 `langchain-<provider>` package.
+
+```bash
+# Anthropic (default)
+MODEL=anthropic:claude-sonnet-4-6
+
+# OpenCode Zen via its OpenAI-compatible endpoint
+LLM_PROVIDER=opencode
+OPENCODE_API_KEY=...
+OPENCODE_MODEL=...
+
+# Any other init_chat_model provider
+LLM_PROVIDER=openai
+MODEL=openai:gpt-4o
+OPENAI_API_KEY=...
+```
+
+For `LLM_PROVIDER=opencode`, the server uses `ChatOpenAI` pointed at
+`OPENCODE_BASE_URL` and switches to the `/responses` API automatically for `gpt-*`
+models.
 
 ## How it works
 
@@ -124,4 +160,7 @@ In the async API, `stream.interrupted()`, `stream.interrupts()`, and `stream.out
   workers. Use a Postgres/SQLite saver.
 - `thread_id` comes from the browser; add auth and derive the thread from the session.
 - v3 event streaming is currently beta; the server silences its experimental warning.
+- `.env` holds secrets and is git-ignored; commit `.env.example` instead, never real keys.
+- `LLM_PROVIDER=opencode` fails fast at startup if `OPENCODE_API_KEY` or
+  `OPENCODE_MODEL` is missing.
 - Add a timeout/cleanup for threads that are paused forever.

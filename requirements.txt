@@ -3,3 +3,5 @@ langchain>=1.3
 langchain-anthropic
 fastapi
 uvicorn
+langchain-openai
+python-dotenv

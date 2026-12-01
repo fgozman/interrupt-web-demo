@@ -7,9 +7,15 @@ Flow:
 
 Run:
   pip install -r requirements.txt
-  export ANTHROPIC_API_KEY=...        # or set FAKE_LLM=1 to try it without a key
+  cp .env.example .env                 # then edit keys/models, see below
   uvicorn server:app --reload
   open http://localhost:8000
+
+Configuration (from .env or the environment):
+  LLM_PROVIDER=anthropic               default; uses ANTHROPIC_API_KEY + MODEL
+  LLM_PROVIDER=opencode                OpenAI-compatible; OPENCODE_API_KEY + OPENCODE_MODEL
+  LLM_PROVIDER=openai|google|...       any init_chat_model provider + MODEL
+  FAKE_LLM=1                           canned replies, no key needed
 """
 
 import json
@@ -19,6 +25,7 @@ from itertools import cycle
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -27,6 +34,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
+# Load .env before make_llm() runs. Real shell env vars take precedence.
+load_dotenv(Path(__file__).with_name(".env"), override=False)
+
 # v3 is beta; silence its "experimental" warning in the server log.
 warnings.filterwarnings("ignore", message=".*v3 streaming protocol.*")
 
@@ -34,7 +44,32 @@ warnings.filterwarnings("ignore", message=".*v3 streaming protocol.*")
 # ---------------------------------------------------------------- model
 
 def make_llm() -> BaseChatModel:
+    provider = os.getenv("LLM_PROVIDER", "anthropic").lower()
     if os.getenv("FAKE_LLM") == "1":
+        provider = "fake"
+
+    if provider == "opencode":
+        # OpenCode Zen (pay-per-use) or Go (subscription) via its OpenAI-compatible API.
+        # List model IDs with:  curl https://opencode.ai/zen/v1/models
+        from langchain_openai import ChatOpenAI
+
+        api_key = os.getenv("OPENCODE_API_KEY")
+        model = os.getenv("OPENCODE_MODEL")
+        if not api_key or not model:
+            raise RuntimeError(
+                "LLM_PROVIDER=opencode needs OPENCODE_API_KEY and OPENCODE_MODEL "
+                "(pick a model ID from https://opencode.ai/zen/v1/models)."
+            )
+        return ChatOpenAI(
+            model=model,
+            api_key=api_key,
+            # Zen: https://opencode.ai/zen/v1   Go: https://opencode.ai/zen/go/v1
+            base_url=os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1"),
+            # Zen serves GPT models on /v1/responses, everything else on /chat/completions.
+            use_responses_api=model.startswith("gpt-"),
+        )
+
+    if provider == "fake":
         from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
         from langchain_core.messages import AIMessage
 
