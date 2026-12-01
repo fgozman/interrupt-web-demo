@@ -141,20 +141,31 @@ Server-side logging goes to stdout via Python's `logging` module under the
 INFO    interrupt_demo: LLM: opencode lane=go model=deepseek-v4.1-flash base_url=https://opencode.ai/zen/go/v1 key=set session_header=yes
 INFO    interrupt_demo: POST /run thread=lg-1 request='Tell Sam their $120 refund is approved'
 INFO    interrupt_demo: [lg-1] stream start leg=run
+INFO    interrupt_demo: node write_draft: enter (first draft)
 INFO    interrupt_demo: node write_draft: request='Tell Sam…' rewrite=False feedback=''
 INFO    interrupt_demo: node write_draft: 412 chars in 1.93s -> draft 412 chars
+INFO    interrupt_demo: node human_review: enter (draft 412 chars) - calling interrupt()
 INFO    interrupt_demo: [lg-1] stream paused at interrupt id=a9f1… after 143 tokens in 2.01s
 INFO    interrupt_demo: POST /resume thread=lg-1 action=approve draft='' feedback=''
+INFO    interrupt_demo: [lg-1] stream start leg=resume:approve
+INFO    interrupt_demo: node human_review: enter (draft 412 chars) - calling interrupt()
 INFO    interrupt_demo: node human_review: resumed with action='approve' feedback=''
+INFO    interrupt_demo: node send: enter
 INFO    interrupt_demo: node send: delivering draft -> 'Subject: Your $120 refund…'
 INFO    interrupt_demo: [lg-1] stream done leg=resume:approve status=sent 0 tokens in 0.01s
 ```
+
+Every node logs an `enter` line first, so you can read the trace as
+`enter → detail → result` per node. Note that `human_review` logs `enter` **twice** per
+review — once before it pauses, and again when the node re-runs from the top on resume.
+Same draft, different interrupt id: that duplicate is the clearest signal that
+`interrupt()` re-executes the node rather than continuing after it.
 
 What gets logged:
 
 | Level | Content |
 | --- | --- |
-| `INFO` | Startup config (provider, lane, model, base URL — never keys), every request to `/`, `/run`, `/resume`, stream start, per-node activity, interrupt ids with token counts and durations, `done` status, failures |
+| `INFO` | Startup config (provider, lane, model, base URL — never keys), every request to `/`, `/run`, `/resume`, stream start, an `enter` line at the top of every node, per-node detail and results, interrupt ids with token counts and durations, `done` status, failures |
 | `DEBUG` | Prompt sizes, each assistant message start, graph compile summary |
 | `ERROR` | Exceptions with the full traceback server-side; the browser only receives a one-line `error` event |
 

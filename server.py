@@ -163,6 +163,8 @@ class State(TypedDict, total=False):
 
 
 def write_draft(state: State) -> State:
+    log.info("node write_draft: enter (%s)",
+             "rewrite from reviewer feedback" if state.get("feedback") else "first draft")
     prompt = f"Write a short customer-support email for this request:\n{state['request']}"
     if state.get("feedback"):
         prompt += (f"\n\nPrevious draft:\n{state['draft']}\n\n"
@@ -181,6 +183,11 @@ def write_draft(state: State) -> State:
 
 
 def human_review(state: State) -> Command[Literal["write_draft", "send"]]:
+    # This line prints twice per review: once on entry, once when the node re-runs
+    # from the top after resuming. Same draft both times, different interrupt id.
+    log.info("node human_review: enter (draft %d chars) - calling interrupt()",
+             len(state.get("draft") or ""))
+
     # Pauses here. The dict below is what the browser receives.
     # NOTE: on resume this node re-runs from the top, so no side effects above this line.
     decision = interrupt({"question": "Send this email?", "draft": state["draft"]})
@@ -199,6 +206,7 @@ def human_review(state: State) -> Command[Literal["write_draft", "send"]]:
 
 
 def send(state: State) -> State:
+    log.info("node send: enter")
     # Real side effects (send the email, write to DB) belong after the interrupt.
     log.info("node send: delivering draft -> %r", preview(state["draft"]))
     return {"status": "sent"}
