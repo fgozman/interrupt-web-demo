@@ -130,6 +130,38 @@ curl https://opencode.ai/zen/v1/models       # Zen
 curl https://opencode.ai/zen/go/v1/models    # Go
 ```
 
+## Logging
+
+Server-side logging goes to stdout via Python's `logging` module under the
+`interrupt_demo` logger. Root stays at `WARNING`, so third-party libraries (`asyncio`,
+`httpx`, `openai`) don't flood the console — `LOG_LEVEL` controls the app's own logger
+(and uvicorn keeps its separate access log).
+
+```text
+INFO    interrupt_demo: LLM: opencode lane=go model=deepseek-v4.1-flash base_url=https://opencode.ai/zen/go/v1 key=set session_header=yes
+INFO    interrupt_demo: POST /run thread=lg-1 request='Tell Sam their $120 refund is approved'
+INFO    interrupt_demo: [lg-1] stream start leg=run
+INFO    interrupt_demo: node write_draft: request='Tell Sam…' rewrite=False feedback=''
+INFO    interrupt_demo: node write_draft: 412 chars in 1.93s -> draft 412 chars
+INFO    interrupt_demo: [lg-1] stream paused at interrupt id=a9f1… after 143 tokens in 2.01s
+INFO    interrupt_demo: POST /resume thread=lg-1 action=approve draft='' feedback=''
+INFO    interrupt_demo: node human_review: resumed with action='approve' feedback=''
+INFO    interrupt_demo: node send: delivering draft -> 'Subject: Your $120 refund…'
+INFO    interrupt_demo: [lg-1] stream done leg=resume:approve status=sent 0 tokens in 0.01s
+```
+
+What gets logged:
+
+| Level | Content |
+| --- | --- |
+| `INFO` | Startup config (provider, lane, model, base URL — never keys), every request to `/`, `/run`, `/resume`, stream start, per-node activity, interrupt ids with token counts and durations, `done` status, failures |
+| `DEBUG` | Prompt sizes, each assistant message start, graph compile summary |
+| `ERROR` | Exceptions with the full traceback server-side; the browser only receives a one-line `error` event |
+
+Every stream line is prefixed with `[<thread_id>]` so the legs of one email are easy to
+follow, and free text goes through `preview()` (truncated, whitespace-collapsed) to keep
+lines greppable and keep whole emails and credentials out of the logs.
+
 ## How it works
 
 ### The graph
@@ -197,6 +229,8 @@ In the async API, `stream.interrupted()`, `stream.interrupts()`, and `stream.out
 
 - `InMemorySaver` loses paused threads on restart and doesn't work across multiple
   workers. Use a Postgres/SQLite saver.
+- Logs are stdout-only with no rotation or request ids beyond `thread_id`; ship them to
+  your platform's log collector for anything long-lived.
 - `thread_id` comes from the browser; add auth and derive the thread from the session.
 - v3 event streaming is currently beta; the server silences its experimental warning.
 - `.env` holds secrets and is git-ignored; commit `.env.example` instead, never real keys.

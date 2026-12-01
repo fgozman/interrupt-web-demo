@@ -22,10 +22,13 @@ Configuration (from .env or the environment):
                                        optional; Go gets a session header
   LLM_PROVIDER=openai|google|...       any init_chat_model provider + MODEL
   FAKE_LLM=1                           canned replies, no key needed
+  LOG_LEVEL=INFO                       DEBUG logs every token; WARNING quiets it
 """
 
 import json
+import logging
 import os
+import time
 import warnings
 from itertools import cycle
 from pathlib import Path
@@ -43,6 +46,27 @@ from pydantic import BaseModel
 
 # Load .env before make_llm() runs. Real shell env vars take precedence.
 load_dotenv(Path(__file__).with_name(".env"), override=False)
+
+# ---------------------------------------------------------------- logging
+
+# Root stays at WARNING so third-party libraries (asyncio, httpx, openai) don't
+# flood the console; LOG_LEVEL raises/lowers our own logger only. uvicorn keeps its
+# own access log.
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("interrupt_demo")
+log.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+
+
+def preview(text: str | None, limit: int = 60) -> str:
+    """Shorten free text for logs; keep log lines greppable and PII-light."""
+    if not text:
+        return ""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
 
 # v3 is beta; silence its "experimental" warning in the server log.
 warnings.filterwarnings("ignore", message=".*v3 streaming protocol.*")
@@ -93,6 +117,11 @@ def make_llm() -> BaseChatModel:
             )
             headers.setdefault("User-Agent", "interrupt-web-demo/0.1")
 
+        log.info(
+            "LLM: opencode lane=%s model=%s base_url=%s key=%s session_header=%s",
+            plan, model, base_url, "set" if api_key else "missing",
+            "yes" if headers else "no",
+        )
         return ChatOpenAI(
             model=model,
             api_key=api_key,
@@ -102,7 +131,6 @@ def make_llm() -> BaseChatModel:
             # /v1/chat/completions.
             use_responses_api=model.startswith("gpt-"),
         )
-
     if provider == "fake":
         from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
         from langchain_core.messages import AIMessage
@@ -113,10 +141,13 @@ def make_llm() -> BaseChatModel:
             AIMessage("Hi Sam, good news: we've approved your $120 refund. Expect it on your "
                       "card within 5 business days. Sorry for the trouble!"),
         ])
+        log.info("LLM: fake (canned replies, no API calls)")
         return GenericFakeChatModel(messages=replies)
 
     from langchain.chat_models import init_chat_model
-    return init_chat_model(os.getenv("MODEL", "anthropic:claude-sonnet-4-6"))
+    model = os.getenv("MODEL", "anthropic:claude-sonnet-4-6")
+    log.info("LLM: provider=%s model=%s", provider, model)
+    return init_chat_model(model)
 
 
 llm = make_llm()
@@ -136,8 +167,16 @@ def write_draft(state: State) -> State:
     if state.get("feedback"):
         prompt += (f"\n\nPrevious draft:\n{state['draft']}\n\n"
                    f"Reviewer feedback to apply:\n{state['feedback']}")
+    log.info("node write_draft: request=%r rewrite=%s feedback=%r",
+             preview(state["request"]), bool(state.get("feedback")),
+             preview(state.get("feedback")))
+    log.debug("node write_draft: prompt %d chars", len(prompt))
+
+    started = time.perf_counter()
     # This LLM call's tokens show up in stream.messages automatically.
     reply = llm.invoke(prompt)
+    log.info("node write_draft: %d chars in %.2fs -> draft %d chars",
+             len(reply.text), time.perf_counter() - started, len(reply.text))
     return {"draft": reply.text, "feedback": ""}
 
 
@@ -147,9 +186,13 @@ def human_review(state: State) -> Command[Literal["write_draft", "send"]]:
     decision = interrupt({"question": "Send this email?", "draft": state["draft"]})
 
     action = decision.get("action")
+    log.info("node human_review: resumed with action=%r feedback=%r",
+             action, preview(decision.get("feedback")))
     if action == "approve":
         return Command(goto="send")
     if action == "edit":
+        log.info("node human_review: draft edited by reviewer -> %r",
+                 preview(decision["draft"]))
         return Command(goto="send", update={"draft": decision["draft"]})
     # reject -> rewrite with feedback, which will hit this interrupt again
     return Command(goto="write_draft", update={"feedback": decision.get("feedback", "")})
@@ -157,6 +200,7 @@ def human_review(state: State) -> Command[Literal["write_draft", "send"]]:
 
 def send(state: State) -> State:
     # Real side effects (send the email, write to DB) belong after the interrupt.
+    log.info("node send: delivering draft -> %r", preview(state["draft"]))
     return {"status": "sent"}
 
 
@@ -171,6 +215,7 @@ builder.add_edge("send", END)
 # InMemorySaver is fine for a demo; use a Postgres/SQLite saver in production
 # so paused threads survive restarts and work across multiple workers.
 graph = builder.compile(checkpointer=InMemorySaver())
+log.debug("graph compiled with InMemorySaver: START -> write_draft -> human_review -> send",)
 
 
 # ---------------------------------------------------------------- SSE plumbing
@@ -179,26 +224,40 @@ def sse(event: str, data) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-async def run_and_stream(graph_input, thread_id: str):
+async def run_and_stream(graph_input, thread_id: str, leg: str = "run"):
     """Stream one leg of the run (start or resume) as SSE events."""
     config = {"configurable": {"thread_id": thread_id}}
+    started = time.perf_counter()
+    tokens = 0
+    log.info("[%s] stream start leg=%s", thread_id, leg)
     try:
         stream = await graph.astream_events(graph_input, config, version="v3")
 
         # 1) Token-by-token LLM output (one ChatModelStream per LLM call)
         async for message in stream.messages:
+            log.debug("[%s] assistant message start", thread_id)
             yield sse("message_start", {})
             async for delta in message.text:
+                tokens += 1
                 yield sse("token", {"text": delta})
 
         # 2) Did we stop at an interrupt?
         #    In the async API these are awaitable METHODS, not properties.
         if await stream.interrupted():
             for intr in await stream.interrupts():
+                log.info("[%s] stream paused at interrupt id=%s after %d tokens in %.2fs",
+                         thread_id, intr.id, tokens, time.perf_counter() - started)
                 yield sse("interrupt", {"id": intr.id, "value": intr.value})
         else:
-            yield sse("done", {"state": await stream.output()})
+            state = await stream.output()
+            log.info("[%s] stream done leg=%s status=%s %d tokens in %.2fs",
+                     thread_id, leg, state.get("status"), tokens,
+                     time.perf_counter() - started)
+            yield sse("done", {"state": state})
     except Exception as exc:  # surface errors to the UI instead of a dead stream
+        # Full traceback server-side, one-line message to the browser.
+        log.exception("[%s] stream failed leg=%s after %d tokens in %.2fs",
+                      thread_id, leg, tokens, time.perf_counter() - started)
         yield sse("error", {"message": str(exc)})
 
 
@@ -222,13 +281,15 @@ class ResumeBody(BaseModel):
 
 @app.get("/")
 def index():
+    log.info("GET / -> index.html")
     return FileResponse(Path(__file__).with_name("index.html"))
 
 
 @app.post("/run")
 def run(body: RunBody):
+    log.info("POST /run thread=%s request=%r", body.thread_id, preview(body.request))
     return StreamingResponse(
-        run_and_stream({"request": body.request}, body.thread_id),
+        run_and_stream({"request": body.request}, body.thread_id, leg="run"),
         media_type="text/event-stream",
         headers=STREAM_HEADERS,
     )
@@ -238,8 +299,10 @@ def run(body: RunBody):
 def resume(body: ResumeBody):
     # Same thread_id as /run. The value passed here is what interrupt() returns.
     decision = body.model_dump(exclude={"thread_id"}, exclude_none=True)
+    log.info("POST /resume thread=%s action=%s draft=%r feedback=%r",
+             body.thread_id, body.action, preview(body.draft), preview(body.feedback))
     return StreamingResponse(
-        run_and_stream(Command(resume=decision), body.thread_id),
+        run_and_stream(Command(resume=decision), body.thread_id, leg=f"resume:{body.action}"),
         media_type="text/event-stream",
         headers=STREAM_HEADERS,
     )
